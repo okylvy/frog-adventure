@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>カエルの冒険</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0d1b2a;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  font-family: 'Courier New', monospace;
+  user-select: none;
+}
+h1 {
+  color: #7fff7f;
+  font-size: 1.8em;
+  margin-bottom: 8px;
+  text-shadow: 0 0 12px #00ff88;
+  letter-spacing: 4px;
+}
+#ui {
+  display: flex;
+  gap: 24px;
+  color: #fff;
+  font-size: 1em;
+  margin-bottom: 8px;
+  background: #16213e;
+  padding: 8px 20px;
+  border-radius: 8px;
+  border: 1px solid #0f3460;
+}
+#ui span { display: flex; align-items: center; gap: 4px; }
+#ui .label { color: #88aacc; font-size: 0.85em; }
+#ui .val { color: #fff; font-weight: bold; font-size: 1.1em; }
+canvas {
+  border: 3px solid #0f3460;
+  border-radius: 4px;
+  display: block;
+  box-shadow: 0 0 30px rgba(0,200,100,0.2);
+}
+#message {
+  color: #ffd700;
+  font-size: 1.1em;
+  margin-top: 8px;
+  min-height: 1.4em;
+  text-align: center;
+  text-shadow: 0 0 8px #ff8800;
+}
+#controls {
+  color: #445566;
+  font-size: 0.8em;
+  margin-top: 6px;
+}
+</style>
+</head>
+<body>
+<h1>🐸 カエルの冒険</h1>
+<div id="ui">
+  <span><span class="label">HP</span><span class="val" id="hp">❤️❤️❤️</span></span>
+  <span><span class="label">SCORE</span><span class="val" id="score">0</span></span>
+  <span><span class="label">LEVEL</span><span class="val" id="level">1</span></span>
+  <span><span class="label">COMBO</span><span class="val" id="combo">x0</span></span>
+</div>
+<canvas id="c"></canvas>
+<div id="message">矢印キー / WASD で移動！ ゴールを目指せ！ 🐸</div>
+<div id="controls">↑↓←→ / WASD で移動 &nbsp;|&nbsp; スペースでリスタート/次のステージ &nbsp;|&nbsp; スマホはスワイプ対応</div>
+
+<script>
+// ─── Constants ───────────────────────────────────────────────
+const CELL = 54;
+const COLS = 13;
+const ROWS = 14;
+const W = COLS * CELL;
+const H = ROWS * CELL;
+
+const canvas = document.getElementById('c');
+canvas.width = W;
+canvas.height = H;
+const ctx = canvas.getContext('2d');
+
+// ─── State ───────────────────────────────────────────────────
+let G = {}; // global game state
+
+function initGame(level = 1, hp = 3, score = 0) {
+  const spd = 1 + (level - 1) * 0.25;
+
+  // Lane layout (index 0 = top = goal, index ROWS-1 = bottom = start)
+  const lanes = [
+    // 0: goal
+    { type: 'goal' },
+    // 1-2: park / safe area
+    { type: 'safe', theme: 'park' },
+    { type: 'safe', theme: 'park' },
+    // 3-5: sky / bird zone
+    { type: 'bird', birds: mkBirds(3, spd * 1.4,  1) },
+    { type: 'bird', birds: mkBirds(2, spd * 1.0, -1) },
+    { type: 'bird', birds: mkBirds(3, spd * 1.7,  1) },
+    // 6: sidewalk divider
+    { type: 'safe', theme: 'walk' },
+    // 7-11: road / car zone
+    { type: 'road', cars: mkCars(3, spd * 1.0, -1) },
+    { type: 'road', cars: mkCars(2, spd * 1.5,  1) },
+    { type: 'road', cars: mkCars(4, spd * 0.8, -1) },
+    { type: 'road', cars: mkCars(3, spd * 1.3,  1) },
+    { type: 'road', cars: mkCars(2, spd * 1.8, -1) },
+    // 12: sidewalk
+    { type: 'safe', theme: 'walk' },
+    // 13: start
+    { type: 'safe', theme: 'grass' },
+  ];
+
+  G = {
+    level, hp, score,
+    lanes,
+    frog: { row: ROWS - 1, col: Math.floor(COLS / 2), dx: 0, dy: -1 },
+    flies: mkFlies(5),
+    particles: [],
+    invincible: 0,
+    combo: 0,
+    t: 0,
+    state: 'playing', // 'playing' | 'dead' | 'won'
+  };
+  updateUI();
+}
+
+// ─── Object factories ─────────────────────────────────────────
+function mkCars(count, spd, dir) {
+  const cars = [];
+  const palette = ['#e74c3c','#e67e22','#3498db','#9b59b6','#1abc9c','#f39c12','#2ecc71'];
+  const minGap = CELL * 1.5; // 車間の最小スペース
+
+  // 先に全車の幅を決定
+  const widths = Array.from({ length: count }, () => CELL * (1.2 + Math.random() * 0.6));
+  const totalUsed = widths.reduce((a, b) => a + b, 0) + minGap * count;
+  // 画面内に収まらない場合は仮想的に画面外も使う（ループで自然に入ってくる）
+  const span = Math.max(W, totalUsed);
+  const step = span / count;
+
+  // 各車を均等間隔に配置（車体幅を考慮してランダムオフセット）
+  let cursor = Math.random() * minGap;
+  for (let i = 0; i < count; i++) {
+    const w = widths[i];
+    cars.push({
+      x: cursor,
+      w,
+      spd: spd * dir * (0.92 + Math.random() * 0.16),
+      color: palette[Math.floor(Math.random() * palette.length)],
+      isTruck: Math.random() < 0.25,
+    });
+    cursor += w + minGap + Math.random() * (step - w - minGap) * 0.6;
+  }
+  return cars;
+}
+
+function mkBirds(count, spd, dir) {
+  const birds = [];
+  for (let i = 0; i < count; i++) {
+    birds.push({
+      x: (i / count) * W + Math.random() * 100,
+      oy: (Math.random() - 0.5) * 20,
+      phase: Math.random() * Math.PI * 2,
+      spd: spd * dir * (0.9 + Math.random() * 0.2),
+      sz: 14 + Math.random() * 8,
+    });
+  }
+  return birds;
+}
+
+function mkFlies(n) {
+  const flies = [];
+  for (let i = 0; i < n; i++) {
+    flies.push({
+      row: 3 + Math.floor(Math.random() * 9),
+      col: 1 + Math.floor(Math.random() * (COLS - 2)),
+      taken: false,
+    });
+  }
+  return flies;
+}
+
+// ─── Update ───────────────────────────────────────────────────
+function update() {
+  if (G.state !== 'playing') return;
+  G.t++;
+  if (G.invincible > 0) G.invincible--;
+
+  // Move cars
+  G.lanes.forEach(lane => {
+    if (lane.type !== 'road') return;
+    lane.cars.forEach(c => {
+      c.x += c.spd;
+      if (c.x > W + 80)  c.x = -c.w - 80;
+      if (c.x < -c.w - 80) c.x = W + 80;
+    });
+  });
+
+  // Move birds
+  G.lanes.forEach((lane, row) => {
+    if (lane.type !== 'bird') return;
+    lane.birds.forEach(b => {
+      b.x += b.spd;
+      b.y = b.oy + Math.sin(G.t * 0.04 + b.phase) * 8;
+      if (b.x > W + 100) b.x = -b.sz * 4;
+      if (b.x < -b.sz * 4) b.x = W + 100;
+    });
+  });
+
+  // Collision check
+  if (G.invincible === 0) checkCollision();
+
+  // Fly collection
+  G.flies.forEach(f => {
+    if (f.taken) return;
+    if (f.row === G.frog.row && f.col === G.frog.col) {
+      f.taken = true;
+      G.score += 50;
+      G.combo++;
+      if (G.hp < 5) G.hp++;
+      burst(G.frog.col * CELL + CELL/2, G.frog.row * CELL + CELL/2, '#ffdd00', 12);
+      msg('ハエをゲット！ +1HP 🪰');
+      updateUI();
+    }
+  });
+
+  // Goal check
+  if (G.frog.row === 0) {
+    G.score += 200 * G.level + G.combo * 10;
+    G.state = 'won';
+    burst(G.frog.col * CELL + CELL/2, CELL/2, '#ffd700', 30);
+    msg('ゴール！ 🎉 次のステージへ...');
+    updateUI();
+  }
+
+  // Particles
+  G.particles = G.particles.filter(p => p.life > 0);
+  G.particles.forEach(p => {
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.15;
+    p.life--;
+  });
+}
+
+function checkCollision() {
+  const { frog, lanes } = G;
+  const lane = lanes[frog.row];
+  const fx = frog.col * CELL + CELL / 2;
+  const fy = frog.row * CELL + CELL / 2;
+  const fr = CELL * 0.28;
+
+  if (lane.type === 'road') {
+    for (const c of lane.cars) {
+      const cl = c.x, cr = c.x + c.w;
+      const ct = frog.row * CELL + 4, cb = (frog.row + 1) * CELL - 4;
+      if (fx + fr > cl && fx - fr < cr && fy + fr > ct && fy - fr < cb) {
+        hitFrog('car'); return;
+      }
+    }
+  }
+  if (lane.type === 'bird') {
+    for (const b of lane.birds) {
+      const laneY = frog.row * CELL + CELL / 2;
+      const bx = b.x + b.sz * 1.5;
+      const by = laneY + b.y;
+      const dx = fx - bx, dy = fy - by;
+      if (Math.sqrt(dx*dx + dy*dy) < fr + b.sz * 0.9) {
+        hitFrog('bird'); return;
+      }
+    }
+  }
+}
+
+function hitFrog(by) {
+  G.hp--;
+  G.combo = 0;
+  burst(G.frog.col * CELL + CELL/2, G.frog.row * CELL + CELL/2, '#ff3333', 16);
+  updateUI();
+  if (G.hp <= 0) {
+    G.state = 'dead';
+    msg('ゲームオーバー... スペースでリスタート');
+    return;
+  }
+  G.frog.row = ROWS - 1;
+  G.frog.col = Math.floor(COLS / 2);
+  G.invincible = 100;
+  msg(by === 'car' ? '🚗 車にひかれた！' : '🦅 トリにつかまった！');
+}
+
+function moveFrog(dx, dy) {
+  if (G.state !== 'playing') return;
+  const nr = G.frog.row + dy;
+  const nc = G.frog.col + dx;
+  if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) return;
+  G.frog.row = nr;
+  G.frog.col = nc;
+  G.frog.dx = dx;
+  G.frog.dy = dy;
+  G.score += 3;
+  updateUI();
+}
+
+// ─── Particles ────────────────────────────────────────────────
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const spd = 2 + Math.random() * 4;
+    G.particles.push({
+      x, y,
+      vx: Math.cos(a) * spd,
+      vy: Math.sin(a) * spd - 2,
+      r: 3 + Math.random() * 4,
+      color,
+      life: 35 + Math.random() * 20,
+      maxLife: 55,
+    });
+  }
+}
+
+// ─── Drawing ──────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawBG();
+  drawFlies();
+  drawCars();
+  drawBirds();
+  drawFrog();
+  drawParticles();
+  drawOverlay();
+  requestAnimationFrame(frame);
+}
+
+function frame() { update(); draw(); }
+
+// Background
+function drawBG() {
+  G.lanes.forEach((lane, row) => {
+    const y = row * CELL;
+
+    if (lane.type === 'goal') {
+      // Park / pond goal
+      ctx.fillStyle = '#1a6b3a';
+      ctx.fillRect(0, y, W, CELL);
+      // Lily pads
+      for (let c = 0; c < COLS; c++) {
+        const px = c * CELL + CELL/2, py = y + CELL/2;
+        ctx.fillStyle = c % 2 === 0 ? '#156b30' : '#0d5225';
+        ctx.beginPath();
+        ctx.ellipse(px, py, CELL*0.38, CELL*0.28, 0, 0, Math.PI*2);
+        ctx.fill();
+        ctx.strokeStyle = '#0a3d1c';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      // Goal star
+      drawStar(W/2, y + CELL/2, '#ffd700', CELL*0.28, CELL*0.13, 6);
+
+    } else if (lane.theme === 'park') {
+      ctx.fillStyle = '#2d8a52';
+      ctx.fillRect(0, y, W, CELL);
+      // Flowers
+      for (let c = 0; c < COLS; c++) {
+        if ((c + row) % 3 === 0) {
+          const fx = c * CELL + CELL*0.5, fy = y + CELL*0.5;
+          const colors = ['#ff6b9d','#ff9b42','#a87aff','#42c9ff'];
+          ctx.fillStyle = colors[(c * 3 + row) % colors.length];
+          for (let p = 0; p < 5; p++) {
+            const pa = p / 5 * Math.PI * 2;
+            ctx.beginPath();
+            ctx.arc(fx + Math.cos(pa)*7, fy + Math.sin(pa)*7, 5, 0, Math.PI*2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#ffee55';
+          ctx.beginPath();
+          ctx.arc(fx, fy, 4, 0, Math.PI*2);
+          ctx.fill();
+        }
+      }
+
+    } else if (lane.theme === 'walk') {
+      // Sidewalk
+      ctx.fillStyle = '#c8bba0';
+      ctx.fillRect(0, y, W, CELL);
+      ctx.strokeStyle = '#b0a080';
+      ctx.lineWidth = 1;
+      for (let c = 0; c < COLS; c++) ctx.strokeRect(c*CELL+0.5, y+0.5, CELL, CELL);
+      // Lamp posts every 4 columns
+      for (let c = 2; c < COLS; c += 4) {
+        ctx.fillStyle = '#888';
+        ctx.fillRect(c*CELL + CELL/2 - 2, y + 4, 4, CELL - 4);
+        ctx.fillStyle = '#ffe066';
+        ctx.beginPath();
+        ctx.arc(c*CELL + CELL/2, y + 6, 7, 0, Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,230,100,0.15)';
+        ctx.beginPath();
+        ctx.arc(c*CELL + CELL/2, y + 6, 18, 0, Math.PI*2);
+        ctx.fill();
+      }
+
+    } else if (lane.type === 'bird') {
+      // Sky
+      const grad = ctx.createLinearGradient(0, y, 0, y + CELL);
+      grad.addColorStop(0, '#7ab8d4');
+      grad.addColorStop(1, '#9dcfe8');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, y, W, CELL);
+      // Cloud
+      const cx = ((G.t * 0.4 + row * 200) % (W + 160)) - 80;
+      cloud(cx, y + CELL*0.35, 30, 'rgba(255,255,255,0.55)');
+
+    } else if (lane.type === 'road') {
+      ctx.fillStyle = '#4a4a5a';
+      ctx.fillRect(0, y, W, CELL);
+      // Road markings
+      ctx.fillStyle = '#666';
+      ctx.fillRect(0, y, W, 2);
+      ctx.fillRect(0, y+CELL-2, W, 2);
+      ctx.strokeStyle = '#ffee44';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([18, 14]);
+      ctx.beginPath();
+      ctx.moveTo(0, y+CELL/2); ctx.lineTo(W, y+CELL/2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+    } else {
+      // Start grass
+      ctx.fillStyle = '#4e9060';
+      ctx.fillRect(0, y, W, CELL);
+      ctx.fillStyle = '#3d7a4e';
+      for (let i = 0; i < COLS * 3; i++) {
+        const gx = (i * 71 + row * 43) % W;
+        ctx.fillRect(gx, y+8, 2, 18);
+        ctx.fillRect(gx+2, y+6, 2, 14);
+      }
+    }
+  });
+}
+
+function cloud(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI*2);
+  ctx.arc(x+r*0.9, y-r*0.3, r*0.75, 0, Math.PI*2);
+  ctx.arc(x+r*1.7, y, r*0.85, 0, Math.PI*2);
+  ctx.arc(x+r*2.4, y+r*0.1, r*0.6, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawStar(cx, cy, color, outer, inner, points) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < points*2; i++) {
+    const r = i%2===0 ? outer : inner;
+    const a = i/points*Math.PI - Math.PI/2;
+    if (i===0) ctx.moveTo(cx+Math.cos(a)*r, cy+Math.sin(a)*r);
+    else ctx.lineTo(cx+Math.cos(a)*r, cy+Math.sin(a)*r);
+  }
+  ctx.closePath();
+  ctx.fill();
+  // Pulse
+  ctx.fillStyle = 'rgba(255,220,0,0.2)';
+  const pulse = (Math.sin(G.t*0.08)+1)/2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, outer*(1+pulse*0.5), 0, Math.PI*2);
+  ctx.fill();
+}
+
+// Cars
+function drawCars() {
+  G.lanes.forEach((lane, row) => {
+    if (lane.type !== 'road') return;
+    const y = row * CELL;
+    lane.cars.forEach(c => drawCar(c, y));
+  });
+}
+
+function drawCar(c, y) {
+  const h = CELL * 0.68;
+  const top = y + (CELL - h)/2;
+  const dir = c.spd > 0 ? 1 : -1;
+  const x = c.x;
+  const w = c.w;
+
+  ctx.save();
+  if (dir < 0) {
+    ctx.translate(x + w/2, y + CELL/2);
+    ctx.scale(-1, 1);
+    ctx.translate(-(x + w/2), -(y + CELL/2));
+  }
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fillRect(x+4, top+h-4, w-4, 6);
+
+  // Body
+  ctx.fillStyle = c.color;
+  ctx.beginPath();
+  ctx.roundRect(x, top + h*0.22, w, h*0.78, 5);
+  ctx.fill();
+
+  if (c.isTruck) {
+    // Truck cab
+    ctx.fillStyle = c.color;
+    ctx.beginPath();
+    ctx.roundRect(x + w*0.55, top, w*0.42, h*0.65, 4);
+    ctx.fill();
+    ctx.fillStyle = '#aaddff88';
+    ctx.fillRect(x+w*0.58, top+3, w*0.16, h*0.38);
+    // Cargo
+    ctx.fillStyle = shadeColor(c.color, -20);
+    ctx.fillRect(x+2, top+h*0.1, w*0.52, h*0.4);
+  } else {
+    // Sedan roof
+    ctx.fillStyle = shadeColor(c.color, 15);
+    ctx.beginPath();
+    ctx.roundRect(x+w*0.18, top, w*0.64, h*0.5, 4);
+    ctx.fill();
+    // Windows
+    ctx.fillStyle = '#aaeeff99';
+    ctx.fillRect(x+w*0.22, top+3, w*0.22, h*0.32);
+    ctx.fillRect(x+w*0.52, top+3, w*0.22, h*0.32);
+  }
+
+  // Wheels
+  [[0.15, 1],[0.82, 1]].forEach(([rx, ry]) => {
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.arc(x+w*rx, top+h*ry, h*0.2, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#888';
+    ctx.beginPath();
+    ctx.arc(x+w*rx, top+h*ry, h*0.1, 0, Math.PI*2); ctx.fill();
+  });
+
+  // Headlight
+  ctx.fillStyle = '#ffff99';
+  ctx.fillRect(x+w-5, top+h*0.32, 5, h*0.18);
+  ctx.fillStyle = '#ff4444';
+  ctx.fillRect(x, top+h*0.32, 4, h*0.1);
+
+  ctx.restore();
+}
+
+function shadeColor(hex, pct) {
+  const n = parseInt(hex.replace('#',''), 16);
+  const r = Math.min(255, Math.max(0, ((n>>16)&0xff)+pct));
+  const g = Math.min(255, Math.max(0, ((n>>8)&0xff)+pct));
+  const b = Math.min(255, Math.max(0, (n&0xff)+pct));
+  return `rgb(${r},${g},${b})`;
+}
+
+// Birds
+function drawBirds() {
+  G.lanes.forEach((lane, row) => {
+    if (lane.type !== 'bird') return;
+    const ly = row * CELL + CELL/2;
+    lane.birds.forEach(b => drawBird(b, ly));
+  });
+}
+
+function drawBird(b, ly) {
+  const x = b.x, y = ly + b.y, sz = b.sz;
+  const dir = b.spd > 0 ? 1 : -1;
+  const wing = Math.sin(G.t * 0.18 + b.phase) * 0.55;
+
+  ctx.save();
+  if (dir < 0) {
+    ctx.translate(x + sz*2, y);
+    ctx.scale(-1, 1);
+    ctx.translate(-x - sz*2, -y);
+  }
+
+  // Wings (behind body)
+  ctx.fillStyle = '#5a3a1a';
+  ctx.save();
+  ctx.translate(x+sz, y);
+  ctx.rotate(wing);
+  ctx.beginPath();
+  ctx.ellipse(0, -sz*0.6, sz*0.45, sz*1.1, -0.2, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.translate(x+sz, y);
+  ctx.rotate(-wing);
+  ctx.beginPath();
+  ctx.ellipse(0, sz*0.6, sz*0.45, sz*1.1, 0.2, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+
+  // Body
+  ctx.fillStyle = '#7b3f10';
+  ctx.beginPath();
+  ctx.ellipse(x+sz, y, sz*0.6, sz*0.38, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Head
+  ctx.fillStyle = '#8b4513';
+  ctx.beginPath();
+  ctx.arc(x+sz*1.52, y-sz*0.08, sz*0.36, 0, Math.PI*2);
+  ctx.fill();
+
+  // Beak
+  ctx.fillStyle = '#e8850a';
+  ctx.beginPath();
+  ctx.moveTo(x+sz*1.88, y-sz*0.08);
+  ctx.lineTo(x+sz*2.25, y+sz*0.02);
+  ctx.lineTo(x+sz*1.88, y+sz*0.18);
+  ctx.closePath();
+  ctx.fill();
+
+  // Eye
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(x+sz*1.65, y-sz*0.18, sz*0.1, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(x+sz*1.67, y-sz*0.21, sz*0.04, 0, Math.PI*2);
+  ctx.fill();
+
+  // Tail
+  ctx.fillStyle = '#4a2a0a';
+  ctx.beginPath();
+  ctx.moveTo(x+sz*0.45, y);
+  ctx.lineTo(x-sz*0.1, y-sz*0.35);
+  ctx.lineTo(x-sz*0.3, y);
+  ctx.lineTo(x-sz*0.1, y+sz*0.35);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// Frog
+function drawFrog() {
+  const { frog, invincible, t } = G;
+  if (invincible > 0 && Math.floor(invincible / 6) % 2 === 0) return;
+
+  const cx = frog.col * CELL + CELL/2;
+  const cy = frog.row * CELL + CELL/2;
+  const sz = CELL * 0.36;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Rotate toward movement direction
+  if      (frog.dy < 0) ctx.rotate(0);
+  else if (frog.dy > 0) ctx.rotate(Math.PI);
+  else if (frog.dx > 0) ctx.rotate(Math.PI/2);
+  else if (frog.dx < 0) ctx.rotate(-Math.PI/2);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.beginPath();
+  ctx.ellipse(2, sz*0.9, sz*0.7, sz*0.25, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  const legAnim = Math.sin(t * 0.25) * 5;
+
+  // Back legs
+  ctx.fillStyle = '#388E3C';
+  ctx.beginPath();
+  ctx.ellipse(-sz*0.72, sz*0.62-legAnim*0.5, sz*0.22, sz*0.34, -0.3, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(sz*0.72, sz*0.62-legAnim*0.5, sz*0.22, sz*0.34, 0.3, 0, Math.PI*2);
+  ctx.fill();
+
+  // Body
+  ctx.fillStyle = '#4CAF50';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, sz, sz*0.85, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Belly
+  ctx.fillStyle = '#c8e6c9';
+  ctx.beginPath();
+  ctx.ellipse(0, sz*0.1, sz*0.58, sz*0.52, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Spots
+  ctx.fillStyle = '#388E3C';
+  ctx.beginPath(); ctx.arc(-sz*0.35, -sz*0.15, sz*0.12, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc( sz*0.35, -sz*0.2,  sz*0.1,  0, Math.PI*2); ctx.fill();
+
+  // Front legs
+  ctx.fillStyle = '#43A047';
+  ctx.beginPath();
+  ctx.ellipse(-sz*0.88, sz*0.08+legAnim*0.4, sz*0.26, sz*0.17, -0.5, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(sz*0.88, sz*0.08+legAnim*0.4, sz*0.26, sz*0.17, 0.5, 0, Math.PI*2);
+  ctx.fill();
+
+  // Eyes
+  const eys = [[-sz*0.44,-sz*0.62],[sz*0.44,-sz*0.62]];
+  eys.forEach(([ex, ey]) => {
+    ctx.fillStyle = '#8BC34A';
+    ctx.beginPath(); ctx.arc(ex, ey, sz*0.27, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#1b2'; // iris
+    ctx.beginPath(); ctx.arc(ex, ey, sz*0.18, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.beginPath(); ctx.arc(ex, ey, sz*0.1, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(ex+sz*0.05, ey-sz*0.05, sz*0.05, 0, Math.PI*2); ctx.fill();
+  });
+
+  // Nostril
+  ctx.fillStyle = '#2E7D32';
+  ctx.beginPath(); ctx.arc(-sz*0.12, -sz*0.38, sz*0.05, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc( sz*0.12, -sz*0.38, sz*0.05, 0, Math.PI*2); ctx.fill();
+
+  // Mouth
+  ctx.strokeStyle = '#1b5e20';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, sz*0.05, sz*0.32, 0.25, Math.PI-0.25);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+// Flies
+function drawFlies() {
+  G.flies.forEach(f => {
+    if (f.taken) return;
+    const x = f.col * CELL + CELL/2;
+    const y = f.row * CELL + CELL/2 + Math.sin(G.t*0.1 + f.col) * 4;
+    // Wings
+    ctx.fillStyle = 'rgba(200,230,255,0.7)';
+    ctx.beginPath(); ctx.ellipse(x-8, y-3, 8, 5, -0.3, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(x+8, y-3, 8, 5,  0.3, 0, Math.PI*2); ctx.fill();
+    // Body
+    ctx.fillStyle = '#222';
+    ctx.beginPath(); ctx.ellipse(x, y, 5, 3.5, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#444';
+    ctx.beginPath(); ctx.arc(x-3, y-1, 3, 0, Math.PI*2); ctx.fill();
+    // Eyes
+    ctx.fillStyle = '#f00';
+    ctx.beginPath(); ctx.arc(x-5, y-2, 1.5, 0, Math.PI*2); ctx.fill();
+  });
+}
+
+// Particles
+function drawParticles() {
+  G.particles.forEach(p => {
+    ctx.globalAlpha = p.life / 55;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// Overlay
+function drawOverlay() {
+  if (G.state === 'dead') {
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff4444';
+    ctx.font = 'bold 44px Courier New';
+    ctx.fillText('ゲームオーバー', W/2, H/2 - 35);
+    ctx.fillStyle = '#fff';
+    ctx.font = '22px Courier New';
+    ctx.fillText(`スコア: ${G.score}`, W/2, H/2 + 8);
+    ctx.fillStyle = '#aaa';
+    ctx.font = '15px Courier New';
+    ctx.fillText('スペース / タップでリスタート', W/2, H/2 + 44);
+  } else if (G.state === 'won') {
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd700';
+    ctx.font = 'bold 44px Courier New';
+    ctx.fillText('ステージクリア！', W/2, H/2 - 35);
+    ctx.fillStyle = '#7fff7f';
+    ctx.font = '22px Courier New';
+    ctx.fillText(`スコア: ${G.score}`, W/2, H/2 + 8);
+    ctx.fillStyle = '#aaa';
+    ctx.font = '15px Courier New';
+    ctx.fillText('スペース / タップで次のステージ', W/2, H/2 + 44);
+  }
+}
+
+// ─── UI helpers ───────────────────────────────────────────────
+function updateUI() {
+  document.getElementById('hp').textContent = '❤️'.repeat(Math.max(0, G.hp));
+  document.getElementById('score').textContent = G.score;
+  document.getElementById('level').textContent = G.level;
+  document.getElementById('combo').textContent = 'x' + G.combo;
+}
+
+let msgTimer = null;
+function msg(text) {
+  document.getElementById('message').textContent = text;
+  if (msgTimer) clearTimeout(msgTimer);
+  if (G.state === 'playing') msgTimer = setTimeout(() => {
+    document.getElementById('message').textContent = '';
+  }, 2200);
+}
+
+// ─── Input ───────────────────────────────────────────────────
+let lastKey = 0;
+document.addEventListener('keydown', e => {
+  if ([' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) e.preventDefault();
+
+  if (e.key === ' ') {
+    if (G.state === 'dead') {
+      initGame(1, 3, 0);
+      msg('スタート！ 🐸 ゴールを目指せ！');
+    } else if (G.state === 'won') {
+      initGame(G.level + 1, G.hp, G.score);
+      msg(`ステージ ${G.level} スタート！`);
+    }
+    return;
+  }
+
+  const now = Date.now();
+  if (now - lastKey < 140) return;
+  lastKey = now;
+
+  const map = {
+    ArrowUp:'U', w:'U', W:'U',
+    ArrowDown:'D', s:'D', S:'D',
+    ArrowLeft:'L', a:'L', A:'L',
+    ArrowRight:'R', d:'R', D:'R',
+  };
+  const dir = map[e.key];
+  if (!dir) return;
+  const dmap = {U:[0,-1],D:[0,1],L:[-1,0],R:[1,0]};
+  moveFrog(...dmap[dir]);
+});
+
+// Touch
+let touch0 = null;
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  touch0 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+}, { passive: false });
+
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  if (!touch0) return;
+  const dx = e.changedTouches[0].clientX - touch0.x;
+  const dy = e.changedTouches[0].clientY - touch0.y;
+  const adx = Math.abs(dx), ady = Math.abs(dy);
+  touch0 = null;
+
+  if (adx < 12 && ady < 12) {
+    if (G.state === 'dead') { initGame(1,3,0); msg('スタート！'); }
+    else if (G.state === 'won') { initGame(G.level+1, G.hp, G.score); msg(`ステージ ${G.level} スタート！`); }
+    return;
+  }
+  if (adx > ady) moveFrog(dx>0?1:-1, 0);
+  else moveFrog(0, dy>0?1:-1);
+}, { passive: false });
+
+// ─── Boot ─────────────────────────────────────────────────────
+initGame(1, 3, 0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
